@@ -106,6 +106,8 @@ const NO_WRITE = 'Your token can read the archive but not change it. To mark fin
 const utf8ToB64 = s => { let bin = ''; new TextEncoder().encode(s).forEach(b => { bin += String.fromCharCode(b); }); return btoa(bin); };
 const b64ToUtf8 = s => new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\s+/g, '')), c => c.charCodeAt(0)));
 const META_LINE = /^[ \t]*[-*+][ \t]+\**(standing|page|rests on|checked by|marked)\**[ \t]*:/i;
+/* Where a note's folder may be: the notes of a section, a question's progress folder, or the old notes/ folder. */
+const NOTE_PATH = /^(?:[A-Za-z0-9._-]+\/)*(?:notes|progress)\/[0-9]+-[A-Za-z0-9._-]+$/;
 
 /* The text of a note with the mark of one finding set, changed or removed. It touches the single
    line `- marked: ...` under the finding's heading and nothing else, as the tool does. Null if the
@@ -150,7 +152,7 @@ function overlayPending(findings) {
 async function remoteMark(id, mark) {
   mark = mark === 'important' || mark === 'irrelevant' ? mark : '';
   const f = S.ix.byId.get(id), n = f && S.ix.noteByNum.get(f.note);
-  if (!f || !n || !/^notes\/[0-9]+-[A-Za-z0-9._-]+$/.test(n.dir || '')) throw new Error('That finding was not found. Reload the page and try again.');
+  if (!f || !n || !NOTE_PATH.test(n.dir || '') || /(^|\/)\.\.?(\/|$)/.test(n.dir)) throw new Error('That finding was not found. Reload the page and try again.');
   const url = REMOTE.api + '/repos/' + REMOTE.repo + '/contents/' + segs(n.dir + '/README.md');
   const headers = { Authorization: 'Bearer ' + ghToken, Accept: 'application/vnd.github+json' };
   const offline = 'GitHub could not be reached. Nothing was changed.';
@@ -203,6 +205,7 @@ function signOut(code) {
   PENDING.clear();
   ghToken = '';
   S.rev = '';
+  S.sections = [];
   S.notes = [];
   S.findings = [];
   S.live = [];
@@ -474,9 +477,9 @@ function parseRoute() {
 
 const S = {
   phase: 'opening', rev: '', me: '', by: lsGet('eia.by') || '',
-  notes: [], findings: [], live: [], questions: [], picture: '', problems: [], inbox: [], git: { repo: false },
-  ix: { byId: new Map(), byNote: new Map(), usedBy: new Map(), noteByNum: new Map(), topics: new Map(), models: [], risk: new Map() },
-  ui: { qNotes: '', topic: '', qFind: '', standing: 'all', identOpen: false, panel: null, notice: null, keyOpen: lsGet('eia.key') === '1' },
+  sections: [], notes: [], findings: [], live: [], questions: [], picture: '', problems: [], inbox: [], git: { repo: false },
+  ix: { byId: new Map(), byNote: new Map(), usedBy: new Map(), noteByNum: new Map(), qByNum: new Map(), secById: new Map(), topics: new Map(), models: [], risk: new Map() },
+  ui: { qNotes: '', topic: '', section: '', kind: '', addPlace: '', qFind: '', standing: 'all', identOpen: false, panel: null, notice: null, keyOpen: lsGet('eia.key') === '1' },
   route: parseRoute(), toast: null, pendingFiles: null, pendingTick: 0, syncing: false, dragging: false, signinError: null, appNew: '',
   seenMax: parseInt(lsGet('eia.seen') || '', 10),
 };
@@ -546,13 +549,17 @@ function reindex() {
   /* A finding one of you marked irrelevant stays in its note, and is left out of the lists and the counts. */
   S.live = S.findings.filter(f => f.mark !== 'irrelevant');
   S.questions.sort((a, b) => b.num - a.num);
-  S.ix = { byId: byId, byNote: byNote, usedBy: usedBy, noteByNum: noteByNum, topics: topics, models: Array.from(models).sort(), risk: risk };
+  const qByNum = new Map(), secById = new Map();
+  S.questions.forEach(q => { q.progress = q.progress || []; q.material = q.material || []; qByNum.set(q.num, q); });
+  S.sections.forEach(x => secById.set(x.id, x));
+  S.ix = { byId: byId, byNote: byNote, usedBy: usedBy, noteByNum: noteByNum, qByNum: qByNum, secById: secById, topics: topics, models: Array.from(models).sort(), risk: risk };
 }
 
 function apply(st) {
   S.rev = st.rev;
   S.me = st.me || '';
   if (!S.by) S.by = S.me;
+  S.sections = st.sections || [];
   S.notes = st.notes || [];
   S.findings = st.findings || [];
   if (REMOTE) overlayPending(S.findings);
@@ -673,7 +680,7 @@ async function doSync() {
     toast((d.log || []).join(' ') || 'In sync.');
   } catch (e) {
     S.ui.notice = { title: 'The archive could not be synced', text: e.message };
-    apply(await call('state').catch(() => ({ rev: S.rev, me: S.me, notes: S.notes, findings: S.findings, questions: S.questions, picture: S.picture, problems: S.problems, inbox: S.inbox, git: S.git })));
+    apply(await call('state').catch(() => ({ rev: S.rev, me: S.me, sections: S.sections, notes: S.notes, findings: S.findings, questions: S.questions, picture: S.picture, problems: S.problems, inbox: S.inbox, git: S.git })));
   }
   S.syncing = false;
   emit();
@@ -967,6 +974,33 @@ function Banners() {
 
 const isNew = n => !isNaN(S.seenMax) && n.num > S.seenMax && n.filed_by !== S.by;
 
+/* Where an entry is shelved: a section, and for a note possibly the question whose progress folder holds it. */
+const secTitle = id => { const x = S.ix.secById.get(id); return x ? x.title : 'Outside any section'; };
+const placeOf = n => n.question != null ? 'q:' + n.question : n.section ? 's:' + n.section : '';
+const placeBody = v => v.indexOf('q:') === 0 ? { question: +v.slice(2) } : v.indexOf('s:') === 0 ? { section: v.slice(2) } : {};
+const placeText = v => {
+  if (v.indexOf('q:') === 0) { const q = S.ix.qByNum.get(+v.slice(2)); return 'the progress folder of Q' + v.slice(2) + (q ? ' (' + secTitle(q.section) + ')' : ''); }
+  return v ? 'the notes of ' + secTitle(v.slice(2)) : '';
+};
+
+function PlaceTags({ n }) {
+  const out = [];
+  if (S.sections.length > 1 || !n.section) out.push(html`<span key="s" class="place">${secTitle(n.section)}</span>`);
+  if (n.question != null) out.push(html`<a key="q" class="place prog" href=${'#question-' + n.question} title="Filed in this question's progress folder">progress on Q${n.question}</a>`);
+  return out;
+}
+
+/* A choice of where a note goes: the notes of a section, or the progress folder of one of its questions. */
+function PlaceSelect({ id, value, onChange, all }) {
+  return html`<select id=${id} class="in sel" value=${value} onChange=${e => onChange(e.target.value)}>
+    <option value="">Choose where it goes…</option>
+    ${S.sections.map(x => html`<optgroup key=${x.id} label=${x.title}>
+      <option value=${'s:' + x.id}>${x.title}: a result in its own right</option>
+      ${S.questions.filter(q => q.section === x.id && q.dir && (all || q.status === 'open')).sort((a, b) => a.num - b.num).map(q => html`<option key=${q.num} value=${'q:' + q.num}>Progress on Q${q.num}${q.title ? ' · ' + q.title : ''}${q.status !== 'open' ? ' (resolved)' : ''}</option>`)}
+    </optgroup>`)}
+  </select>`;
+}
+
 function NoteRow({ n }) {
   const fs = (S.ix.byNote.get(n.num) || []).filter(f => f.mark !== 'irrelevant');
   const tally = {};
@@ -983,6 +1017,7 @@ function NoteRow({ n }) {
         ${n.written_by ? html`<span>written by ${n.written_by}</span>` : null}
         ${n.pdf && n.source ? null : html`<span>${n.pdf ? 'no LaTeX source' : n.source ? 'LaTeX source only, no PDF' : 'no PDF or source'}</span>`}
         ${!fs.length ? html`<span class="todo-tag">findings not recorded yet</span>` : null}
+        <${PlaceTags} n=${n} />
         ${n.topics.map(t => html`<button key=${t} class="topic" onClick=${() => { S.ui.topic = t; emit(); }}>${t}</button>`)}
       </div>
     </div>
@@ -1000,11 +1035,22 @@ function NotesView() {
     </div></div>`;
   }
   const ts = terms(ui.qNotes);
-  const list = S.notes.filter(n => (!ui.topic || n.topics.indexOf(ui.topic) !== -1) && ts.every(t => n._hay.indexOf(t) !== -1));
+  const inSec = n => !ui.section || n.section === ui.section;
+  const ofKind = n => !ui.kind || (ui.kind === 'results') === (n.question == null);
+  const list = S.notes.filter(n => inSec(n) && ofKind(n) && (!ui.topic || n.topics.indexOf(ui.topic) !== -1) && ts.every(t => n._hay.indexOf(t) !== -1));
   const topics = Array.from(S.ix.topics.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   return html`<div class="wrap pad">
     <div class="filters">
       <input id="q-notes" class="in search" type="search" placeholder="Search titles, summaries and statements" aria-label="Search notes" value=${ui.qNotes} onInput=${e => { ui.qNotes = e.target.value; emit(); }} />
+      ${S.sections.length ? html`<select id="section-filter" class="in sel" aria-label="Filter by section" value=${ui.section} onChange=${e => { ui.section = e.target.value; emit(); }}>
+        <option value="">All sections</option>
+        ${S.sections.map(x => html`<option key=${x.id} value=${x.id}>${x.title} (${S.notes.filter(n => n.section === x.id).length})</option>`)}
+      </select>
+      <select id="kind-filter" class="in sel" aria-label="Results or progress" value=${ui.kind} onChange=${e => { ui.kind = e.target.value; emit(); }}>
+        <option value="">Results and progress</option>
+        <option value="results">Results in their own right</option>
+        <option value="progress">Progress on questions</option>
+      </select>` : null}
       ${topics.length ? html`<select id="topic-filter" class="in sel" aria-label="Filter by topic" value=${ui.topic} onChange=${e => { ui.topic = e.target.value; emit(); }}>
         <option value="">All topics</option>
         ${topics.map(t => html`<option key=${t[0]} value=${t[0]}>${t[0]} (${t[1]})</option>`)}
@@ -1012,7 +1058,7 @@ function NotesView() {
     </div>
     ${S.findings.length ? html`<${StandingKey} names=${true} />` : null}
     ${list.length ? html`<div class="rows">${list.map(n => html`<${NoteRow} key=${n.num} n=${n} />`)}</div>`
-      : html`<p class="quiet-line">No note matches. <button class="lnk" onClick=${() => { ui.qNotes = ''; ui.topic = ''; emit(); }}>Clear the filters</button></p>`}
+      : html`<p class="quiet-line">No note matches. <button class="lnk" onClick=${() => { ui.qNotes = ''; ui.topic = ''; ui.section = ''; ui.kind = ''; emit(); }}>Clear the filters</button></p>`}
   </div>`;
 }
 
@@ -1426,6 +1472,7 @@ function NotePage({ num, focus }) {
   const [jump, setJump] = useState(null);
   const [busy, setBusy] = useState(false);
   const [qText, setQText] = useState('');
+  const [dest, setDest] = useState('');
   const pick = useRef(null), pickTex = useRef(null);
   const nf = S.findings.length;
   useEffect(() => {
@@ -1486,6 +1533,14 @@ function NotePage({ num, focus }) {
     const ok = await act('question', { text: qText.trim(), by: S.by, raised_in: n.num });
     if (ok) setQText('');
   };
+  const move = async e => {
+    e.preventDefault();
+    if (!dest || dest === placeOf(n)) { setMode(null); return; }
+    setBusy(true);
+    const ok = await act('note/move', Object.assign({ num: n.num }, placeBody(dest)), 'Note ' + n.num + ' moved to ' + placeText(dest) + '.');
+    setBusy(false);
+    if (ok) setMode(null);
+  };
   const doc = n.pdf || n.source;
   const prompt = doc ? 'Complete note ' + n.num + ' of the archive. Read ' + n.dir + '/' + doc + ', then in ' + n.dir + '/README.md write the summary and record every finding, as AGENTS.md describes. Add the questions it raises. Run ./archive check, then ./archive sync.' : '';
   return html`<div class=${cx('note', split ? 'split' : 'solo')}>
@@ -1493,7 +1548,7 @@ function NotePage({ num, focus }) {
     <div class="ledger">
       <a class="back" href="#notes">← All notes</a>
       ${mode === 'edit' ? html`<${NoteForm} n=${n} onDone=${() => setMode(null)} />` : html`<header>
-        <div class="eyebrow">Note ${n.num}${isNew(n) ? html`<span class="new">new</span>` : null}</div>
+        <div class="eyebrow">Note ${n.num} · ${secTitle(n.section)}${n.question != null ? html` · <a href=${'#question-' + n.question}>progress on Q${n.question}</a>` : null}${isNew(n) ? html`<span class="new">new</span>` : null}</div>
         <h2 class="note-title"><${Rich} src=${n.title || 'Untitled'} inline=${true} /></h2>
         <div class="meta">
           <span>${fmtDate(n.date)}</span>
@@ -1508,11 +1563,17 @@ function NotePage({ num, focus }) {
           <button class="btn sm" onClick=${() => setMode('edit')}>Edit details</button>
           <button class="btn sm" disabled=${busy} onClick=${() => pick.current.click()}>${n.pdf ? 'Replace the PDF' : 'Attach a PDF'}</button>
           <button class="btn sm" disabled=${busy} onClick=${() => pickTex.current.click()}>${n.source ? 'Replace the source' : 'Attach the LaTeX source'}</button>
+          ${REMOTE ? null : html`<button class="btn sm" onClick=${() => { setDest(placeOf(n)); setMode('move'); }}>Move</button>`}
           <button class="btn sm quiet danger" onClick=${() => setMode('del')}>Remove the note</button>
           <input ref=${pick} id="attach-pdf" type="file" accept="application/pdf,.pdf" hidden onChange=${attach} />
           <input ref=${pickTex} id="attach-tex" type="file" accept=".tex,.ltx,.latex" hidden onChange=${attachTex} />
         </div>
         ${n.source || others.length ? html`<p class="filelist">${n.source ? html`<span>LaTeX source:</span><a href=${outHref('/files/' + n.dir + '/' + encodeURIComponent(n.source))} target="_blank" rel="noopener">${n.source}</a>` : null}${others.length ? html`<span>Also in the folder:</span>${others.map(f => html`<a key=${f.name} href=${outHref('/files/' + n.dir + '/' + encodeURIComponent(f.name))} target="_blank" rel="noopener">${f.name}</a>`)}` : null}</p>` : null}
+        ${mode === 'move' ? html`<form class="confirm" onSubmit=${move}>
+          <p>The note is in <code>${n.dir}/</code>. Move it, with its files, to another place. Its number and findings stay the same, and links to it are kept working.</p>
+          <div class="hstack"><${PlaceSelect} id="move-to" value=${dest} onChange=${setDest} all=${true} />
+            <button class="btn primary sm" type="submit" disabled=${busy || !dest || dest === placeOf(n)}>Move it</button><button class="btn sm" type="button" onClick=${() => setMode(null)}>Cancel</button></div>
+        </form>` : null}
         ${mode === 'del' ? html`<div class="confirm">
           <p>Remove note ${n.num} with its ${plural(fs.length, 'finding')}${n.pdf || n.source ? ' and its files' : ''}? It disappears from the archive for both of you at the next sync. The repository's history keeps a copy.</p>
           <div class="hstack"><button class="btn danger solid sm" disabled=${busy} onClick=${del}>Remove the note</button><button class="btn sm" onClick=${() => setMode(null)}>Keep it</button></div>
@@ -1558,6 +1619,8 @@ function QuestionItem({ q, compact }) {
   const dom = 'q-' + q.num;
   const run = async (path, body, msg) => { setBusy(true); const ok = await act(path, body, msg); setBusy(false); if (ok) setMode(null); };
   const refs = ans.split(/[,;\s]+/).filter(x => /^\d+\.\d+$/.test(x));
+  const prog = q.progress.slice().sort((a, b) => b - a), mat = q.material;
+  const tree = p => REMOTE ? 'https://github.com/' + REMOTE.repo + '/tree/' + encodeURIComponent(REMOTE.branch) + '/' + segs(p) : '';
   return html`<article class=${cx('q', resolved && 'done')} id=${dom}>
     <div class="q-label">Q${q.num}${q.major ? html`<span class="q-major" title="One of you regards this as a major question">major</span>` : null}</div>
     <div>
@@ -1567,6 +1630,14 @@ function QuestionItem({ q, compact }) {
         <div class="hstack"><button class="btn primary sm" type="submit" disabled=${busy || !text.trim()}>Save</button><button class="btn sm" type="button" onClick=${() => setMode(null)}>Cancel</button></div>
       </form>` : html`<${Rich} src=${q.text} class="q-text" />`}
       ${resolved && q.resolution ? html`<p class="remark" style="margin-top:8px"><span class="remark-k">Resolution.</span> <${Rich} src=${q.resolution} inline=${true} /></p>` : null}
+      ${!compact && (prog.length || mat.length || (q.dir && !resolved)) ? html`<details class="prog" open=${prog.length + mat.length > 0 && prog.length + mat.length <= 4}>
+        <summary>${prog.length || mat.length ? 'Progress: ' + [prog.length ? plural(prog.length, 'note') : '', mat.length ? plural(mat.length, 'other item') : ''].filter(Boolean).join(' and ') : 'Progress: nothing yet'}</summary>
+        <p class="prog-where">Partial results go in <code>${q.dir}/progress/</code>: notes filed with <code>./archive new --question ${q.num}</code>, and any other material as files.</p>
+        ${prog.length ? html`<ul class="prog-list">${prog.map(num => { const pn = S.ix.noteByNum.get(num); return html`<li key=${num}><a href=${'#note-' + num}><span class="pn">N${num}</span>${pn ? html`<${Rich} src=${pn.title || 'Untitled'} inline=${true} />` : null}</a></li>`; })}</ul>` : null}
+        ${mat.length ? html`<ul class="prog-list">${mat.map(m => html`<li key=${m.name}>${m.folder
+          ? (REMOTE ? html`<a href=${tree(m.path)} target="_blank" rel="noopener">${m.name}/</a>` : html`<span>${m.name}/</span>`)
+          : html`<a href=${outHref('/files/' + segs(m.path))} target="_blank" rel="noopener">${m.name}</a>`}<span class="pm">${[m.title, m.by, m.date ? fmtDate(m.date) : '', m.folder ? plural(m.files, 'file') : ''].filter(Boolean).join(' · ')}</span></li>`)}</ul>` : null}
+      </details>` : null}
       ${mode === 'resolve' ? html`<form class="inline-form" onSubmit=${e => { e.preventDefault(); if (needBy()) run('question/resolve', { num: q.num, by: S.by, resolution: text.trim(), answered_by: refs }, 'Q' + q.num + ' resolved.'); }}>
         <label class="lab" for=${dom + '-res'}>How was it settled?</label>
         <textarea id=${dom + '-res'} class="in tex" rows="3" value=${text} onInput=${e => setText(e.target.value)} placeholder="The answer in a sentence or two." /><${Preview} src=${text} />
@@ -1584,6 +1655,7 @@ function QuestionItem({ q, compact }) {
         ${mode ? null : html`<span class="grow"></span>
           ${resolved ? html`<button class="lnk act" onClick=${() => run('question/reopen', { num: q.num }, 'Q' + q.num + ' reopened.')}>Reopen</button>`
             : html`<button class="lnk act" onClick=${() => { setText(''); setAns(''); setMode('resolve'); }}>Resolve</button>`}
+          ${resolved || REMOTE || !q.dir ? null : html`<a class="lnk act" href="#add" onClick=${() => { S.ui.addPlace = 'q:' + q.num; }}>Add a PDF to its progress</a>`}
           ${resolved ? null : html`<button class="lnk act" onClick=${() => run('question/major', { num: q.num, major: !q.major }, 'Q' + q.num + (q.major ? ' is no longer marked major.' : ' marked major.'))}>${q.major ? 'Not major' : 'Mark major'}</button>`}
           <button class="lnk act" onClick=${() => { setText(q.text); setMode('edit'); }}>Edit</button>
           <button class="lnk act danger" onClick=${() => setMode('del')}>Remove</button>`}
@@ -1595,6 +1667,11 @@ function QuestionItem({ q, compact }) {
 function QuestionsView({ focus }) {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
+  const [sec, setSec] = useState(() => lsGet('eia.qsec') || '');
+  const secs = S.sections.concat(S.questions.some(q => !S.ix.secById.has(q.section)) ? [{ id: '', title: 'Outside any section' }] : []);
+  const bySec = list => secs.map(x => [x, list.filter(q => (S.ix.secById.has(q.section) ? q.section : '') === x.id)]).filter(g => g[1].length);
+  const grouped = list => bySec(list).map(g => html`<div key=${g[0].id} class="q-sec">${secs.length > 1 ? html`<h3 class="q-sec-title">${g[0].title}</h3>` : null}<div class="qlist">${g[1].map(q => html`<${QuestionItem} key=${q.num} q=${q} />`)}</div></div>`);
+  const askSec = S.ix.secById.has(sec) ? sec : (S.sections[0] ? S.sections[0].id : '');
   // Major questions first; otherwise the order of the archive.
   const open = S.questions.filter(q => q.status === 'open').map((q, i) => [q, i]).sort((x, y) => (y[0].major ? 1 : 0) - (x[0].major ? 1 : 0) || x[1] - y[1]).map(x => x[0]);
   const done = S.questions.filter(q => q.status !== 'open');
@@ -1612,22 +1689,24 @@ function QuestionsView({ focus }) {
     e.preventDefault();
     if (!text.trim() || !needBy()) return;
     setBusy(true);
-    const ok = await act('question', { text: text.trim(), by: S.by });
+    const ok = await act('question', { text: text.trim(), by: S.by, section: askSec });
     setBusy(false);
     if (ok) setText('');
   };
   return html`<div class="wrap pad">
-    <div class="view-head"><h2>Open questions</h2><p class="lede">What the theory still has to explain. Point an agent at one, or settle it and say which finding does. The ones you regard as major come first.</p></div>
+    <div class="view-head"><h2>Open questions</h2><p class="lede">What the theory still has to explain, section by section. Each question has a progress folder for the partial results on it. Point an agent at one, or settle it and say which finding does. The ones you regard as major come first.</p></div>
     <form class="inline-form panel" style="margin-bottom:8px" onSubmit=${ask}>
       <label class="lab" for="q-new">Ask a question</label>
       <textarea id="q-new" class="in tex" rows="2" value=${text} onInput=${e => setText(e.target.value)} placeholder="One self-contained question. Markdown, with $…$ for mathematics." />
       <${Preview} src=${text} />
-      <div class="hstack"><button class="btn primary sm" type="submit" disabled=${busy || !text.trim()}>Add the question</button></div>
+      <div class="hstack">${S.sections.length ? html`<label class="lab" for="q-sec" style="margin:0">In</label><select id="q-sec" class="in sel" style="width:auto" value=${askSec} onChange=${e => { setSec(e.target.value); lsSet('eia.qsec', e.target.value); }}>
+        ${S.sections.map(x => html`<option key=${x.id} value=${x.id}>${x.title}</option>`)}</select>` : null}
+        <button class="btn primary sm" type="submit" disabled=${busy || !text.trim()}>Add the question</button></div>
     </form>
-    ${open.length ? html`<div class="qlist">${open.map(q => html`<${QuestionItem} key=${q.num} q=${q} />`)}</div>`
+    ${open.length ? grouped(open)
       : html`<p class="quiet-line">${done.length ? 'No question is open.' : 'No questions yet. The first one you ask appears here.'}</p>`}
     ${done.length ? html`<details class="resolved" open=${focusDone}><summary>${plural(done.length, 'resolved question')}</summary>
-      <div class="qlist">${done.map(q => html`<${QuestionItem} key=${q.num} q=${q} />`)}</div></details>` : null}
+      ${grouped(done)}</details>` : null}
   </div>`;
 }
 
@@ -1686,10 +1765,11 @@ function PictureView() {
 const PROMPTS = [
   ['Get briefed', 'Read AGENTS.md, then PICTURE.md, INDEX.md and QUESTIONS.md. Tell me in ten lines where the theory stands and what is weakest.'],
   ['See what is already done', 'Scan INDEX.md and tell me whether anything in the archive already addresses this question, and with what standing: QUESTION'],
-  ['File a PDF', 'File ~/Downloads/NAME.pdf and its LaTeX source ~/Downloads/NAME.tex in the archive as AGENTS.md describes: create the note with both files, write the summary of what it proves, record every finding with its page and standing, add the questions it raises. Run ./archive check, then ./archive sync.'],
+  ['File a PDF', 'File ~/Downloads/NAME.pdf and its LaTeX source ~/Downloads/NAME.tex in the archive as AGENTS.md describes: create the note with both files, in the progress folder of the question it works on (./archive new --question N) or in the notes of its section (--section NAME), write the summary of what it proves, record every finding with its page and standing, add the questions it raises. Run ./archive check, then ./archive sync.'],
   ['Empty the inbox', 'File everything in inbox/ as AGENTS.md describes, one note per PDF, then run ./archive check and ./archive sync.'],
   ['Check a claim', 'Check the proof of finding 12.3 line by line against its PDF. Record what you find as a remark on the finding. If the argument fails, set its standing to gap and say exactly where. Do not mark it verified: only we do that.'],
-  ['Attack a question', 'Read QUESTIONS.md, pick the open question you judge most tractable, and work on it. Write the result up as a PDF with its LaTeX source and file it as a new note.'],
+  ['Attack a question', 'Read QUESTIONS.md, pick the open question you judge most tractable, and work on it. Write the result up as a PDF with its LaTeX source and file it as a new note in that question\'s progress folder (./archive new --question N).'],
+  ['Add progress on a question', 'Work on Q12. Put what you find in its progress folder, as AGENTS.md describes: proved results as notes there (./archive new --question 12), anything else (a partial argument, a computation, code) as files in the same folder, each saying what it shows and how far it can be trusted. Run ./archive check, then ./archive sync.'],
   ['Correct a note', 'In note 12, correct THIS in the LaTeX source, rebuild the PDF, and update the note as "Revising a note" in AGENTS.md describes. Run ./archive check, then ./archive sync.'],
   ['Add missing files', 'Run ./archive check. For every note it lists as lacking a LaTeX source or a PDF, add the file with ./archive attach if you have it, and tell me which notes you could not supply.'],
   ['Redraw the picture', 'Revise PICTURE.md so that it reflects the current ledger, as AGENTS.md describes. Then run ./archive sync.'],
@@ -1699,7 +1779,7 @@ function AgentsView() {
   const g = S.git;
   return html`<div class="wrap pad"><div class="agents">
     <div class="view-head" style="margin-bottom:0"><h2>Connect an agent</h2>
-      <p class="lede">The archive is a folder of plain files: the PDFs, and Markdown that records what each one claims. Any agent that can open the folder can read it and file into it. The rules live in AGENTS.md at the top of the folder, and INDEX.md gives every note's summary, so an agent can see what has been done without opening a PDF.</p></div>
+      <p class="lede">The archive is a folder of plain files, in sections (${S.sections.map(x => x.title).join(', ') || 'none yet'}): the PDFs, and Markdown that records what each one claims. Each question has a progress folder where agents put their partial results. Any agent that can open the folder can read it and file into it. The rules live in AGENTS.md at the top of the folder, and INDEX.md gives every note's summary, so an agent can see what has been done without opening a PDF.</p></div>
 
     <section><h3>${REMOTE ? 'Reading online' : g.repo && g.remote && g.upstream ? 'Shared through GitHub' : 'Not shared yet'}</h3>
       ${REMOTE ? html`<p>You are reading the archive online, straight from its private GitHub repository. The only thing this copy can change is the mark on a finding, important or irrelevant. To add a note, set a standing or sync, use the app on your computer (<code>./archive open</code>) or an agent.</p>`
@@ -1759,6 +1839,7 @@ function AddNote() {
   const [tex, setTex] = useState(null);
   const [pages, setPages] = useState(null);
   const [d, setD] = useState({ title: '', written_by: '', topics: [], summary: '', origin: '' });
+  const [place, setPlace] = useState(() => { const v = S.ui.addPlace || ''; S.ui.addPlace = ''; return v; });
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [over, setOver] = useState(false);
@@ -1793,12 +1874,13 @@ function AddNote() {
     e.preventDefault();
     setErr('');
     if (!d.title.trim()) { setErr('Give the note a title.'); return; }
+    if (!place) { setErr('Say where the note goes: the progress folder of the question it works on, or the notes of its section.'); return; }
     if (!needBy()) return;
     setBusy(true);
     try {
       const up = file ? await uploadFile(file) : null;
       const src = tex ? await uploadFile(tex) : null;
-      const res = await call('note', Object.assign({ by: S.by, upload: up, source_upload: src }, d));
+      const res = await call('note', Object.assign({ by: S.by, upload: up, source_upload: src }, d, placeBody(place)));
       toast('Filed as note ' + res.num + '.');
       location.hash = 'note-' + res.num;
     } catch (x) { setErr(x.message); }
@@ -1810,7 +1892,7 @@ function AddNote() {
         onDragOver=${e => { e.preventDefault(); setOver(true); }} onDragLeave=${() => setOver(false)}
         onDrop=${e => { e.preventDefault(); e.stopPropagation(); setOver(false); S.dragging = false; emit(); take(e.dataTransfer.files); }}>
         <h2>Add a PDF</h2>
-        <p>Drop it here, together with its LaTeX source if you have it. The note gets the next number and its own folder; then you, or an agent, record what it claims.</p>
+        <p>Drop it here, together with its LaTeX source if you have it. The note gets the next number and its own folder, in its section or in the progress folder of the question it works on; then you, or an agent, record what it claims.</p>
         <div class="hstack" style="justify-content:center">
           <button class="btn primary" onClick=${() => pickAny.current.click()}>Choose the PDF and its .tex</button>
           <button class="btn" onClick=${() => setStarted(true)}>Write a note without a PDF</button>
@@ -1832,6 +1914,9 @@ function AddNote() {
       <input ref=${pickTex} id="add-tex" type="file" accept=".tex,.ltx,.latex" hidden onChange=${chosen} />
       <div><label class="lab" for="add-title">Title</label>
         <input id="add-title" class="in" value=${d.title} onInput=${e => set('title', e.target.value)} placeholder="The note's title, as written" /></div>
+      <div><label class="lab" for="add-place">Where it goes</label>
+        <${PlaceSelect} id="add-place" value=${place} onChange=${setPlace} />
+        <p class="hint" style="margin-top:6px">Partial results on an open question go into that question's progress folder. A result in its own right goes into the notes of its section.</p></div>
       <div class="grid2">
         <div><label class="lab" for="add-model">Written by (the model or agent)</label>
           <input id="add-model" class="in" list="model-list" value=${d.written_by} onInput=${e => set('written_by', e.target.value)} placeholder="e.g. the model that produced the PDF" /></div>
