@@ -470,16 +470,25 @@ function parseRoute() {
   let m;
   if ((m = /^note-(\d+)$/.exec(hsh))) return { view: 'note', num: +m[1] };
   if ((m = /^finding-(\d+)-(\d+)$/.exec(hsh))) return { view: 'note', num: +m[1], focus: m[1] + '.' + m[2] };
-  if ((m = /^question-(\d+)$/.exec(hsh))) return { view: 'questions', focus: +m[1] };
+  if ((m = /^question-(\d+)$/.exec(hsh))) return { view: 'question', num: +m[1] };
+  if ((m = /^(notes|findings)\/([a-z0-9-]+)$/.exec(hsh))) return { view: m[1], sec: m[2] === 'unsorted' ? '' : m[2] };
   if (['notes', 'findings', 'questions', 'picture', 'agents', 'add'].indexOf(hsh) !== -1) return { view: hsh };
   return { view: 'notes' };
+}
+
+/* Go to a page with some of its filters set. Opening a folder clears its filters, so they are set
+   once the page has changed. */
+function goTo(hash, preset) {
+  if (location.hash === hash) { Object.assign(S.ui, preset || {}); emit(); return; }
+  S.ui.pending = preset || null;
+  location.hash = hash;
 }
 
 const S = {
   phase: 'opening', rev: '', me: '', by: lsGet('eia.by') || '',
   sections: [], notes: [], findings: [], live: [], questions: [], picture: '', problems: [], inbox: [], git: { repo: false },
-  ix: { byId: new Map(), byNote: new Map(), usedBy: new Map(), noteByNum: new Map(), qByNum: new Map(), secById: new Map(), topics: new Map(), models: [], risk: new Map() },
-  ui: { qNotes: '', topic: '', section: '', kind: '', addPlace: '', qFind: '', standing: 'all', identOpen: false, panel: null, notice: null, keyOpen: lsGet('eia.key') === '1' },
+  ix: { byId: new Map(), byNote: new Map(), usedBy: new Map(), noteByNum: new Map(), qByNum: new Map(), secById: new Map(), shelf: new Map(), topics: new Map(), models: [], risk: new Map() },
+  ui: { qHome: '', qNotes: '', topic: '', addPlace: '', qFind: '', standing: 'all', withProg: false, pending: null, identOpen: false, panel: null, notice: null, keyOpen: lsGet('eia.key') === '1' },
   route: parseRoute(), toast: null, pendingFiles: null, pendingTick: 0, syncing: false, dragging: false, signinError: null, appNew: '',
   seenMax: parseInt(lsGet('eia.seen') || '', 10),
 };
@@ -552,7 +561,15 @@ function reindex() {
   const qByNum = new Map(), secById = new Map();
   S.questions.forEach(q => { q.progress = q.progress || []; q.material = q.material || []; qByNum.set(q.num, q); });
   S.sections.forEach(x => secById.set(x.id, x));
-  S.ix = { byId: byId, byNote: byNote, usedBy: usedBy, noteByNum: noteByNum, qByNum: qByNum, secById: secById, topics: topics, models: Array.from(models).sort(), risk: risk };
+  /* What each topic folder holds: its results, the partial results on its questions, its questions,
+     and the findings of both. Whatever sits outside every folder is shelved under ''. */
+  const shelf = new Map();
+  const at = id => { const k = secById.has(id) ? id : ''; if (!shelf.has(k)) shelf.set(k, { results: [], progress: [], questions: [], open: [], findings: [], progFindings: [] }); return shelf.get(k); };
+  S.sections.forEach(x => at(x.id));
+  S.notes.forEach(n => (n.question == null ? at(n.section).results : at(n.section).progress).push(n));
+  S.questions.forEach(q => { const b = at(q.section); b.questions.push(q); if (q.status === 'open') b.open.push(q); });
+  S.live.forEach(f => { const n = noteByNum.get(f.note); if (n) (n.question == null ? at(n.section).findings : at(n.section).progFindings).push(f); });
+  S.ix = { byId: byId, byNote: byNote, usedBy: usedBy, noteByNum: noteByNum, qByNum: qByNum, secById: secById, shelf: shelf, topics: topics, models: Array.from(models).sort(), risk: risk };
 }
 
 function apply(st) {
@@ -877,8 +894,10 @@ function tallyLine() {
   if (!S.notes.length && !S.questions.length) return 'Nothing filed yet';
   const v = S.live.filter(f => f.standing === 'verified').length;
   const oq = S.questions.filter(q => q.status === 'open').length;
-  return [plural(S.notes.length, 'note'), plural(S.live.length, 'finding') + (S.live.length ? ', ' + v + ' verified' : ''), oq + ' open ' + (oq === 1 ? 'question' : 'questions')].join(' · ');
+  const res = S.notes.filter(n => n.question == null).length;
+  return [plural(res, 'result'), plural(S.notes.length - res, 'partial result'), plural(S.live.length, 'finding') + (S.live.length ? ', ' + v + ' verified' : ''), oq + ' open ' + (oq === 1 ? 'question' : 'questions')].join(' · ');
 }
+
 
 function Identity() {
   const [v, setV] = useState('');
@@ -930,9 +949,12 @@ function SyncControl() {
 }
 
 function Rail() {
-  const cur = (S.route.view === 'note' || S.route.view === 'add') ? 'notes' : S.route.view;
+  const r = S.route, rn = r.view === 'note' ? S.ix.noteByNum.get(r.num) : null;
+  const cur = r.view === 'note' ? (rn && rn.question != null ? 'questions' : 'notes') : r.view === 'add' ? 'notes' : r.view === 'question' ? 'questions' : r.view;
   const oq = S.questions.filter(q => q.status === 'open').length;
-  const tabs = [['notes', 'Notes', S.notes.length], ['findings', 'Findings', S.live.length], ['questions', 'Questions', oq], ['picture', 'The picture', 0], ['agents', 'Agents', 0]];
+  let nRes = 0, nFind = 0;
+  S.ix.shelf.forEach(b => { nRes += b.results.length; nFind += b.findings.length; });
+  const tabs = [['notes', 'Notes', nRes], ['findings', 'Findings', nFind], ['questions', 'Questions', oq], ['picture', 'The picture', 0], ['agents', 'Agents', 0]];
   const bad = S.problems.filter(p => p.level !== 'todo');
   return html`<nav class="rail" aria-label="Sections"><div class="wrap">
     <div class="tabs">${tabs.map(t => html`<a key=${t[0]} class="tab" href=${'#' + t[0]} aria-current=${cur === t[0] ? 'page' : null}>${t[1]}${t[2] ? html`<span class="n">${t[2]}</span>` : null}</a>`)}</div>
@@ -974,38 +996,59 @@ function Banners() {
 
 const isNew = n => !isNaN(S.seenMax) && n.num > S.seenMax && n.filed_by !== S.by;
 
-/* Where an entry is shelved: a section, and for a note possibly the question whose progress folder holds it. */
-const secTitle = id => { const x = S.ix.secById.get(id); return x ? x.title : 'Outside any section'; };
+/* Where an entry is shelved: a topic folder (a section of the archive), and for a note possibly the
+   question whose progress folder holds it. */
+const NO_SHELF = { results: [], progress: [], questions: [], open: [], findings: [], progFindings: [] };
+const secId = id => S.ix.secById.has(id) ? id : '';
+const secTitle = id => { const x = S.ix.secById.get(id); return x ? x.title : 'Unsorted'; };
+const shelfOf = id => S.ix.shelf.get(id) || NO_SHELF;
+const folderHref = (mode, id) => '#' + mode + '/' + (id || 'unsorted');
 const placeOf = n => n.question != null ? 'q:' + n.question : n.section ? 's:' + n.section : '';
 const placeBody = v => v.indexOf('q:') === 0 ? { question: +v.slice(2) } : v.indexOf('s:') === 0 ? { section: v.slice(2) } : {};
 const placeText = v => {
-  if (v.indexOf('q:') === 0) { const q = S.ix.qByNum.get(+v.slice(2)); return 'the progress folder of Q' + v.slice(2) + (q ? ' (' + secTitle(q.section) + ')' : ''); }
-  return v ? 'the notes of ' + secTitle(v.slice(2)) : '';
+  if (v.indexOf('q:') === 0) { const q = S.ix.qByNum.get(+v.slice(2)); return 'the progress of Q' + v.slice(2) + (q ? ' (' + secTitle(q.section) + ')' : ''); }
+  return v ? secTitle(v.slice(2)) : '';
 };
 
-function PlaceTags({ n }) {
-  const out = [];
-  if (S.sections.length > 1 || !n.section) out.push(html`<span key="s" class="place">${secTitle(n.section)}</span>`);
-  if (n.question != null) out.push(html`<a key="q" class="place prog" href=${'#question-' + n.question} title="Filed in this question's progress folder">progress on Q${n.question}</a>`);
+/* The topic folders in their order, and one for whatever sits outside them while there is any. */
+function folders() {
+  const out = S.sections.slice();
+  const loose = S.ix.shelf.get('');
+  if (loose && (loose.results.length || loose.progress.length || loose.questions.length)) {
+    out.push({ id: '', title: 'Unsorted', summary: 'Filed outside every topic folder, usually by an agent working from older instructions. Open each one and use Move to put it in its folder.' });
+  }
   return out;
 }
 
-/* A choice of where a note goes: the notes of a section, or the progress folder of one of its questions. */
+/* ctx 'folder': the note is shown inside its folder; ctx 'question': on its question's page. */
+function PlaceTags({ n, ctx }) {
+  const out = [];
+  if (!ctx) out.push(html`<a key="s" class="place" href=${folderHref('notes', secId(n.section))}>${secTitle(n.section)}</a>`);
+  if (n.question != null && ctx !== 'question') out.push(html`<a key="q" class="place prog" href=${'#question-' + n.question} title="A partial result, kept with its question">partial result on Q${n.question}</a>`);
+  return out;
+}
+
+/* A choice of where a note goes: the notes of a folder, or the progress of one of its questions. */
 function PlaceSelect({ id, value, onChange, all }) {
   return html`<select id=${id} class="in sel" value=${value} onChange=${e => onChange(e.target.value)}>
     <option value="">Choose where it goes…</option>
     ${S.sections.map(x => html`<optgroup key=${x.id} label=${x.title}>
       <option value=${'s:' + x.id}>${x.title}: a result in its own right</option>
-      ${S.questions.filter(q => q.section === x.id && q.dir && (all || q.status === 'open')).sort((a, b) => a.num - b.num).map(q => html`<option key=${q.num} value=${'q:' + q.num}>Progress on Q${q.num}${q.title ? ' · ' + q.title : ''}${q.status !== 'open' ? ' (resolved)' : ''}</option>`)}
+      ${S.questions.filter(q => q.section === x.id && q.dir && (all || q.status === 'open')).sort((a, b) => a.num - b.num).map(q => html`<option key=${q.num} value=${'q:' + q.num}>Partial result on Q${q.num}${q.title ? ' · ' + q.title : ''}${q.status !== 'open' ? ' (resolved)' : ''}</option>`)}
     </optgroup>`)}
   </select>`;
 }
 
-function NoteRow({ n }) {
+function NoteRow({ n, ctx, onTopic }) {
   const fs = (S.ix.byNote.get(n.num) || []).filter(f => f.mark !== 'irrelevant');
   const tally = {};
   fs.forEach(f => { tally[f.standing] = (tally[f.standing] || 0) + 1; });
   const nImp = fs.filter(f => f.mark === 'important').length;
+  /* A topic narrows the notes of the folder the note is in. */
+  const topic = t => {
+    if (onTopic) { onTopic(t); return; }
+    goTo(folderHref('notes', secId(n.section)), { topic: t, qNotes: '' });
+  };
   return html`<article class="row">
     <div class="num">${n.num}</div>
     <div>
@@ -1017,15 +1060,93 @@ function NoteRow({ n }) {
         ${n.written_by ? html`<span>written by ${n.written_by}</span>` : null}
         ${n.pdf && n.source ? null : html`<span>${n.pdf ? 'no LaTeX source' : n.source ? 'LaTeX source only, no PDF' : 'no PDF or source'}</span>`}
         ${!fs.length ? html`<span class="todo-tag">findings not recorded yet</span>` : null}
-        <${PlaceTags} n=${n} />
-        ${n.topics.map(t => html`<button key=${t} class="topic" onClick=${() => { S.ui.topic = t; emit(); }}>${t}</button>`)}
+        <${PlaceTags} n=${n} ctx=${ctx} />
+        ${n.topics.map(t => html`<button key=${t} class="topic" onClick=${() => topic(t)}>${t}</button>`)}
       </div>
     </div>
     <div class="row-tally">${nImp ? html`<span class="tl imp" title=${plural(nImp, 'finding') + ' marked important'}><${Star} on=${true} />${nImp}</span>` : null}${STANDINGS.filter(s => tally[s.id]).map(s => html`<span key=${s.id} class="tl" data-st=${s.id} title=${s.label}><${Mark} st=${s.id} />${tally[s.id]}</span>`)}</div>
   </article>`;
 }
 
-function NotesView() {
+/* ------------------------------------------------------------------ topic folders */
+
+function FolderIcon({ big }) {
+  return html`<svg class=${cx('folder-ico', big && 'big')} viewBox="0 0 40 32" width=${big ? 52 : 40} height=${big ? 42 : 32} aria-hidden="true">
+    <path class="fi-back" d="M2 6.6A2.6 2.6 0 0 1 4.6 4h9.9a2.6 2.6 0 0 1 1.9.8l2.4 2.6h16.6A2.6 2.6 0 0 1 38 10v17.4a2.6 2.6 0 0 1-2.6 2.6H4.6A2.6 2.6 0 0 1 2 27.4z" />
+    <path class="fi-front" d="M2 12.6A2.6 2.6 0 0 1 4.6 10h30.8a2.6 2.6 0 0 1 2.6 2.6v14.8a2.6 2.6 0 0 1-2.6 2.6H4.6A2.6 2.6 0 0 1 2 27.4z" />
+  </svg>`;
+}
+
+/* How the findings of a folder stand, as one bar: a segment per standing, as long as its count. */
+function StandingBar({ findings }) {
+  if (!findings.length) return html`<div class="sbar empty" aria-hidden="true"></div>`;
+  const counts = {};
+  findings.forEach(f => { counts[f.standing] = (counts[f.standing] || 0) + 1; });
+  const parts = STANDINGS.filter(s => counts[s.id]);
+  const label = parts.map(s => counts[s.id] + ' ' + s.label.toLowerCase()).join(' · ');
+  return html`<div class="sbar" role="img" aria-label=${'Findings: ' + label} title=${label}>${parts.map(s => html`<span key=${s.id} data-st=${s.id} style=${'flex-grow:' + counts[s.id]}></span>`)}</div>`;
+}
+
+function FolderCard({ f, mode }) {
+  const b = shelfOf(f.id);
+  const latest = b.results.reduce((m, n) => (!m || (n.date || '') > (m.date || '')) ? n : m, null);
+  const main = mode === 'findings' ? plural(b.findings.length, 'finding') : plural(b.results.length, 'result');
+  return html`<a class=${cx('folder', !f.id && 'loose')} href=${folderHref(mode, f.id)}>
+    <div class="folder-top">
+      <${FolderIcon} />
+      <div class="folder-name"><h3>${f.title}</h3><span class="folder-count">${main}</span></div>
+      <svg class="folder-go" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5" /></svg>
+    </div>
+    ${f.summary ? html`<${Rich} src=${f.summary} inline=${true} tag="p" class="folder-sum" />` : null}
+    <div class="folder-foot">
+      <${StandingBar} findings=${b.findings} />
+      <div class="folder-meta">
+        <span>${mode === 'findings' ? 'from ' + plural(b.results.length, 'result') : plural(b.findings.length, 'finding')}</span>
+        ${b.open.length ? html`<span>${plural(b.open.length, 'open question')}</span>` : null}
+        ${latest && latest.date ? html`<span>latest ${fmtDate(latest.date)}</span>` : null}
+      </div>
+    </div>
+  </a>`;
+}
+
+function FolderHead({ f, mode }) {
+  const b = shelfOf(f.id);
+  return html`<header class="folder-head">
+    <${FolderIcon} big=${true} />
+    <div class="folder-head-text">
+      <h2>${f.title}</h2>
+      ${f.summary ? html`<${Rich} src=${f.summary} inline=${true} tag="p" class="lede" />` : null}
+      <p class="folder-line">
+        <span>${plural(b.results.length, 'result')}</span>
+        <span>${plural(b.findings.length, 'finding')}</span>
+        ${b.open.length ? html`<span>${plural(b.open.length, 'open question')}</span>` : null}
+        ${mode === 'notes' ? html`<a href=${folderHref('findings', f.id)}>Read its findings →</a>` : html`<a href=${folderHref('notes', f.id)}>See its notes →</a>`}
+      </p>
+    </div>
+  </header>`;
+}
+
+function Crumbs({ trail }) {
+  return html`<nav class="crumbs" aria-label="You are here">${trail.map((t, i) => html`${i ? html`<span class="sep" aria-hidden="true">/</span>` : null}${t[1] ? html`<a href=${t[1]}>${t[0]}</a>` : html`<span aria-current="page">${t[0]}</span>`}`)}</nav>`;
+}
+
+/* The questions of a folder, beside its notes: where its partial results are. */
+function FolderQuestions({ b }) {
+  const open = b.open.slice().sort((x, y) => (y.major ? 1 : 0) - (x.major ? 1 : 0) || x.num - y.num);
+  const done = b.questions.filter(q => q.status !== 'open').sort((x, y) => x.num - y.num);
+  const item = q => html`<li key=${q.num}><a href=${'#question-' + q.num}>
+    <span class="fq-n">Q${q.num}</span>
+    <span class="fq-t">${q.title || 'Question ' + q.num}${q.major ? html`<span class="q-major in">major</span>` : null}</span>
+    ${q.progress.length ? html`<span class="fq-p">${plural(q.progress.length, 'partial result')}</span>` : null}
+  </a></li>`;
+  return html`<aside class="folder-aside" aria-label="The questions of this folder">
+    ${open.length ? html`<h3>Open questions</h3><ul class="fq">${open.map(item)}</ul>` : null}
+    ${done.length ? html`<details class="fq-done"><summary>${plural(done.length, 'resolved question')}</summary><ul class="fq">${done.map(item)}</ul></details>` : null}
+    <p class="fq-foot">Partial results are kept with their question.</p>
+  </aside>`;
+}
+
+function NotesHome() {
   const ui = S.ui;
   if (!S.notes.length) {
     return html`<div class="wrap pad"><div class="empty">
@@ -1034,31 +1155,64 @@ function NotesView() {
       <div class="hstack"><a class="btn primary" href="#add">Add a PDF</a><a class="btn" href="#agents">Connect an agent</a></div>
     </div></div>`;
   }
-  const ts = terms(ui.qNotes);
-  const inSec = n => !ui.section || n.section === ui.section;
-  const ofKind = n => !ui.kind || (ui.kind === 'results') === (n.question == null);
-  const list = S.notes.filter(n => inSec(n) && ofKind(n) && (!ui.topic || n.topics.indexOf(ui.topic) !== -1) && ts.every(t => n._hay.indexOf(t) !== -1));
-  const topics = Array.from(S.ix.topics.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const fs = folders();
+  const prog = S.notes.filter(n => n.question != null);
+  const progQs = new Set(prog.map(n => n.question)).size;
+  const ts = terms(ui.qHome);
+  let body;
+  if (ts.length) {
+    const hit = n => ts.every(t => n._hay.indexOf(t) !== -1);
+    const res = S.notes.filter(n => n.question == null && hit(n));
+    const pr = prog.filter(hit);
+    body = html`<div class="hits">
+      ${res.length ? html`<p class="hits-n">${plural(res.length, 'result')} match.</p>` : html`<p class="quiet-line">No result matches.</p>`}
+      ${fs.map(f => { const mine = res.filter(n => secId(n.section) === f.id); return mine.length ? html`<section key=${f.id} class="hit-group">
+        <h3 class="q-sec-title"><a href=${folderHref('notes', f.id)}>${f.title}</a><span class="n">${mine.length}</span></h3>
+        <div class="rows">${mine.map(n => html`<${NoteRow} key=${n.num} n=${n} ctx="folder" />`)}</div></section>` : null; })}
+      ${pr.length ? html`<details class="resolved"><summary>${plural(pr.length, 'partial result')} on questions also ${pr.length === 1 ? 'matches' : 'match'}</summary>
+        <div class="rows">${pr.map(n => html`<${NoteRow} key=${n.num} n=${n} />`)}</div></details>` : null}
+    </div>`;
+  } else {
+    body = html`<div class="folders">${fs.map(f => html`<${FolderCard} key=${f.id} f=${f} mode="notes" />`)}</div>
+      ${prog.length ? html`<p class="aside-line">${plural(prog.length, 'partial result')} on ${plural(progQs, 'question')} ${prog.length === 1 ? 'is' : 'are'} kept with ${progQs === 1 ? 'its question' : 'their questions'}, not here. <a href="#questions">Questions →</a></p>` : null}`;
+  }
   return html`<div class="wrap pad">
-    <div class="filters">
-      <input id="q-notes" class="in search" type="search" placeholder="Search titles, summaries and statements" aria-label="Search notes" value=${ui.qNotes} onInput=${e => { ui.qNotes = e.target.value; emit(); }} />
-      ${S.sections.length ? html`<select id="section-filter" class="in sel" aria-label="Filter by section" value=${ui.section} onChange=${e => { ui.section = e.target.value; emit(); }}>
-        <option value="">All sections</option>
-        ${S.sections.map(x => html`<option key=${x.id} value=${x.id}>${x.title} (${S.notes.filter(n => n.section === x.id).length})</option>`)}
-      </select>
-      <select id="kind-filter" class="in sel" aria-label="Results or progress" value=${ui.kind} onChange=${e => { ui.kind = e.target.value; emit(); }}>
-        <option value="">Results and progress</option>
-        <option value="results">Results in their own right</option>
-        <option value="progress">Progress on questions</option>
-      </select>` : null}
-      ${topics.length ? html`<select id="topic-filter" class="in sel" aria-label="Filter by topic" value=${ui.topic} onChange=${e => { ui.topic = e.target.value; emit(); }}>
-        <option value="">All topics</option>
-        ${topics.map(t => html`<option key=${t[0]} value=${t[0]}>${t[0]} (${t[1]})</option>`)}
-      </select>` : null}
+    <div class="view-head"><h2>Notes</h2><p class="lede">The results of the archive, shelved by topic. Open a folder to see its notes.</p></div>
+    <div class="filters"><input id="q-home" class="in search" type="search" placeholder="Search every result" aria-label="Search every result" value=${ui.qHome} onInput=${e => { ui.qHome = e.target.value; emit(); }} /></div>
+    ${body}
+  </div>`;
+}
+
+function NotesFolder({ id }) {
+  const ui = S.ui;
+  const f = folders().find(x => x.id === id);
+  if (!f) return html`<div class="wrap pad"><p class="quiet-line">There is no such folder.</p><p><a href="#notes">All folders</a></p></div>`;
+  const b = shelfOf(id);
+  const ts = terms(ui.qNotes);
+  const tcount = new Map();
+  b.results.forEach(n => n.topics.forEach(t => tcount.set(t, (tcount.get(t) || 0) + 1)));
+  const topics = Array.from(tcount.entries()).sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0]));
+  const list = b.results.filter(n => (!ui.topic || n.topics.indexOf(ui.topic) !== -1) && ts.every(t => n._hay.indexOf(t) !== -1));
+  return html`<div class="wrap pad">
+    <${Crumbs} trail=${[['Notes', '#notes'], [f.title]]} />
+    <${FolderHead} f=${f} mode="notes" />
+    <div class=${cx('folder-body', b.questions.length && 'with-aside')}>
+      <div class="folder-main">
+        ${b.results.length ? html`<div class="filters">
+          <input id="q-notes" class="in search" type="search" placeholder=${'Search ' + f.title} aria-label=${'Search the notes in ' + f.title} value=${ui.qNotes} onInput=${e => { ui.qNotes = e.target.value; emit(); }} />
+          ${topics.length > 1 || ui.topic ? html`<select id="topic-filter" class="in sel" aria-label="Filter by topic" value=${ui.topic} onChange=${e => { ui.topic = e.target.value; emit(); }}>
+            <option value="">All topics</option>
+            ${ui.topic && !tcount.has(ui.topic) ? html`<option value=${ui.topic}>${ui.topic} (0)</option>` : null}
+            ${topics.map(t => html`<option key=${t[0]} value=${t[0]}>${t[0]} (${t[1]})</option>`)}
+          </select>` : null}
+        </div>
+        <${StandingKey} names=${true} />` : null}
+        ${list.length ? html`<div class="rows">${list.map(n => html`<${NoteRow} key=${n.num} n=${n} ctx="folder" />`)}</div>`
+          : b.results.length ? html`<p class="quiet-line">No note here matches. <button class="lnk" onClick=${() => { ui.qNotes = ''; ui.topic = ''; emit(); }}>Clear the filters</button></p>`
+          : html`<p class="quiet-line">No results in this folder yet.${b.progress.length ? ' Its questions hold ' + plural(b.progress.length, 'partial result') + '.' : ''}</p>`}
+      </div>
+      ${b.questions.length ? html`<${FolderQuestions} b=${b} />` : null}
     </div>
-    ${S.findings.length ? html`<${StandingKey} names=${true} />` : null}
-    ${list.length ? html`<div class="rows">${list.map(n => html`<${NoteRow} key=${n.num} n=${n} />`)}</div>`
-      : html`<p class="quiet-line">No note matches. <button class="lnk" onClick=${() => { ui.qNotes = ''; ui.topic = ''; ui.section = ''; ui.kind = ''; emit(); }}>Clear the filters</button></p>`}
   </div>`;
 }
 
@@ -1363,13 +1517,7 @@ function FindingBlock({ f, source, onPage }) {
   </article>`;
 }
 
-function FindingsView() {
-  const ui = S.ui;
-  const [limit, setLimit] = useState(40);
-  /* The findings marked important when this page was opened come first. Marking one here does not
-     move it until the page is opened again, so nothing jumps away from under the pointer. */
-  const pin = useRef(null);
-  if (pin.current === null && S.live.length) pin.current = new Set(S.live.filter(f => f.mark === 'important').map(f => f.id));
+function FindingsHome() {
   if (!S.findings.length) {
     return html`<div class="wrap pad"><div class="empty">
       <h2>No findings yet</h2>
@@ -1377,41 +1525,82 @@ function FindingsView() {
       <p>They appear here as notes are filed.</p>
     </div></div>`;
   }
+  const fs = folders();
+  const imp = S.live.filter(f => f.mark === 'important').length;
+  const risk = S.live.filter(f => S.ix.risk.has(f.id)).length;
+  const verified = S.live.filter(f => f.standing === 'verified').length;
+  let progF = 0;
+  S.ix.shelf.forEach(b => { progF += b.progFindings.length; });
+  return html`<div class="wrap pad">
+    <div class="view-head"><h2>Findings</h2><p class="lede">Every claim of the results, shelved by topic with its standing. Open a folder to read its findings.</p></div>
+    <div class="pills quick" role="group" aria-label="Across every folder">
+      ${imp ? html`<button class="pill" onClick=${() => goTo('#findings/all', { standing: 'important', withProg: true, qFind: '', topic: '' })}><span class="star-c"><${Star} on=${true} /></span>Marked important<span class="n">${imp}</span></button>` : null}
+      ${verified ? html`<button class="pill" data-st="verified" onClick=${() => goTo('#findings/all', { standing: 'verified', withProg: true, qFind: '', topic: '' })}><${Mark} st="verified" />Verified<span class="n">${verified}</span></button>` : null}
+      ${risk ? html`<button class="pill" onClick=${() => goTo('#findings/all', { standing: 'risk', withProg: true, qFind: '', topic: '' })}>At risk<span class="n">${risk}</span></button>` : null}
+      <a class="pill" href="#findings/all">Every folder at once</a>
+    </div>
+    <div class="folders">${fs.map(f => html`<${FolderCard} key=${f.id} f=${f} mode="findings" />`)}</div>
+    ${progF ? html`<p class="aside-line">The ${plural(progF, 'finding')} of partial results on questions are kept with those notes. A folder can show them too. <a href="#questions">Questions →</a></p>` : null}
+  </div>`;
+}
+
+/* The findings of one folder, or of every folder ('all'): those of its results, and on request those
+   of the partial results on its questions. */
+function FindingsList({ id }) {
+  const ui = S.ui;
+  const [limit, setLimit] = useState(40);
+  /* The findings marked important when this page was opened come first. Marking one here does not
+     move it until the page is opened again, so nothing jumps away from under the pointer. */
+  const pin = useRef(null);
+  const all = id === 'all';
+  const f = all ? { id: 'all', title: 'Every folder' } : folders().find(x => x.id === id);
+  if (!f) return html`<div class="wrap pad"><p class="quiet-line">There is no such folder.</p><p><a href="#findings">All folders</a></p></div>`;
+  const note = x => S.ix.noteByNum.get(x.note);
+  const inScope = x => { const n = note(x); return !!n && (all || secId(n.section) === id); };
+  const scoped = S.live.filter(inScope);
+  const progN = scoped.filter(x => note(x).question != null).length;
+  const pool = ui.withProg ? scoped : scoped.filter(x => note(x).question == null);
+  if (pin.current === null && pool.length) pin.current = new Set(pool.filter(x => x.mark === 'important').map(x => x.id));
   const counts = {};
-  S.live.forEach(f => { counts[f.standing] = (counts[f.standing] || 0) + 1; });
+  pool.forEach(x => { counts[x.standing] = (counts[x.standing] || 0) + 1; });
   const ts = terms(ui.qFind);
-  const matches = f => {
-    if (ui.topic) { const n = S.ix.noteByNum.get(f.note); if (!n || n.topics.indexOf(ui.topic) === -1) return false; }
-    return ts.every(t => f._hay.indexOf(t) !== -1);
+  const matches = x => {
+    if (ui.topic) { const n = note(x); if (!n || n.topics.indexOf(ui.topic) === -1) return false; }
+    return ts.every(t => x._hay.indexOf(t) !== -1);
   };
-  const important = S.live.filter(f => f.mark === 'important').length;
-  const atRisk = S.live.filter(f => S.ix.risk.has(f.id)).length;
-  if (ui.standing === 'important' && !important) ui.standing = 'all';
-  const list = S.live.filter(f => {
-    if (ui.standing === 'risk' ? !S.ix.risk.has(f.id) : ui.standing === 'important' ? f.mark !== 'important' : (ui.standing !== 'all' && f.standing !== ui.standing)) return false;
-    return matches(f);
+  const important = pool.filter(x => x.mark === 'important').length;
+  const atRisk = pool.filter(x => S.ix.risk.has(x.id)).length;
+  const standing = (ui.standing === 'important' && !important) || (ui.standing === 'risk' && !atRisk) || (ST[ui.standing] && !counts[ui.standing]) ? 'all' : ui.standing;
+  const list = pool.filter(x => {
+    if (standing === 'risk' ? !S.ix.risk.has(x.id) : standing === 'important' ? x.mark !== 'important' : (standing !== 'all' && x.standing !== standing)) return false;
+    return matches(x);
   });
   if (pin.current && pin.current.size) list.sort((a, b) => (pin.current.has(b.id) ? 1 : 0) - (pin.current.has(a.id) ? 1 : 0));
-  const hidden = S.findings.filter(f => f.mark === 'irrelevant' && matches(f));
-  const pill = (id, label, n) => html`<button key=${id} class=${cx('pill', ui.standing === id && 'on')} data-st=${ST[id] ? id : null} aria-pressed=${ui.standing === id} onClick=${() => { ui.standing = id; setLimit(40); emit(); }}>
-    ${ST[id] ? html`<${Mark} st=${id} />` : null}${label}<span class="n">${n}</span></button>`;
+  const hidden = S.findings.filter(x => x.mark === 'irrelevant' && inScope(x) && (ui.withProg || note(x).question == null) && matches(x));
+  const pill = (pid, label, n) => html`<button key=${pid} class=${cx('pill', standing === pid && 'on')} data-st=${ST[pid] ? pid : null} aria-pressed=${standing === pid} onClick=${() => { ui.standing = pid; setLimit(40); emit(); }}>
+    ${ST[pid] ? html`<${Mark} st=${pid} />` : null}${label}<span class="n">${n}</span></button>`;
   return html`<div class="wrap pad">
+    <${Crumbs} trail=${[['Findings', '#findings'], [f.title]]} />
+    ${all ? html`<div class="view-head"><h2>All findings</h2><p class="lede">The findings of every folder at once.</p></div>` : html`<${FolderHead} f=${f} mode="findings" />`}
     <div class="filters">
       <input id="q-find" class="in search" type="search" placeholder="Search statements, names and remarks" aria-label="Search findings" value=${ui.qFind} onInput=${e => { ui.qFind = e.target.value; setLimit(40); emit(); }} />
       ${ui.topic ? html`<span class="topic">${ui.topic}<button type="button" aria-label="Clear the topic filter" onClick=${() => { ui.topic = ''; emit(); }}>×</button></span>` : null}
     </div>
+    ${progN ? html`<label class="toggle"><input type="checkbox" checked=${ui.withProg} onChange=${e => { ui.withProg = e.target.checked; pin.current = null; setLimit(40); emit(); }} />
+      <span>Also show the ${plural(progN, 'finding')} of partial results on ${all ? 'the questions' : 'its questions'}</span></label>` : null}
     <div class="pills" role="group" aria-label="Filter by standing">
-      ${pill('all', 'All', S.live.length)}
+      ${pill('all', 'All', pool.length)}
       ${important ? pill('important', 'Important', important) : null}
       ${STANDINGS.filter(s => counts[s.id]).map(s => pill(s.id, s.label, counts[s.id]))}
       ${atRisk ? pill('risk', 'At risk', atRisk) : null}
     </div>
     <${StandingKey} />
-    ${list.length ? html`<div class="thms">${list.slice(0, limit).map(f => html`<${FindingBlock} key=${f.id} f=${f} source=${true} />`)}</div>` : html`<p class="quiet-line">No finding matches.</p>`}
+    ${list.length ? html`<div class="thms">${list.slice(0, limit).map(x => html`<${FindingBlock} key=${x.id} f=${x} source=${true} />`)}</div>`
+      : html`<p class="quiet-line">${pool.length ? 'No finding matches.' : 'No findings in this folder yet.'}</p>`}
     ${list.length > limit ? html`<div class="hstack" style="margin-top:14px"><button class="btn" onClick=${() => setLimit(limit + 60)}>Show ${Math.min(60, list.length - limit)} more</button></div>` : null}
     ${hidden.length ? html`<details class="resolved"><summary>${plural(hidden.length, 'finding')} marked irrelevant</summary>
       <p class="quiet-line">Left out of the list and the counts above. Each one is still in its note.</p>
-      <div class="thms">${hidden.map(f => html`<${FindingBlock} key=${f.id} f=${f} source=${true} />`)}</div>
+      <div class="thms">${hidden.map(x => html`<${FindingBlock} key=${x.id} f=${x} source=${true} />`)}</div>
     </details>` : null}
   </div>`;
 }
@@ -1523,9 +1712,10 @@ function NotePage({ num, focus }) {
   };
   const del = async () => {
     setBusy(true);
+    const back = n.question != null ? '#question-' + n.question : folderHref('notes', secId(n.section));
     const ok = await act('note/delete', { num: n.num }, 'Note ' + n.num + ' removed.');
     setBusy(false);
-    if (ok) location.hash = 'notes';
+    if (ok) location.hash = back;
   };
   const ask = async e => {
     e.preventDefault();
@@ -1546,15 +1736,17 @@ function NotePage({ num, focus }) {
   return html`<div class=${cx('note', split ? 'split' : 'solo')}>
     ${split ? html`<${PdfReader} key=${pdfUrl} url=${pdfUrl} name=${n.pdf} jump=${jump} onHide=${() => setShowPdf(false)} />` : null}
     <div class="ledger">
-      <a class="back" href="#notes">← All notes</a>
+      <${Crumbs} trail=${n.question != null
+        ? [['Questions', '#questions'], ['Q' + n.question, '#question-' + n.question], ['Note ' + n.num]]
+        : [['Notes', '#notes'], [secTitle(n.section), folderHref('notes', secId(n.section))], ['Note ' + n.num]]} />
       ${mode === 'edit' ? html`<${NoteForm} n=${n} onDone=${() => setMode(null)} />` : html`<header>
-        <div class="eyebrow">Note ${n.num} · ${secTitle(n.section)}${n.question != null ? html` · <a href=${'#question-' + n.question}>progress on Q${n.question}</a>` : null}${isNew(n) ? html`<span class="new">new</span>` : null}</div>
+        <div class="eyebrow">Note ${n.num} · ${secTitle(n.section)}${n.question != null ? html` · <a href=${'#question-' + n.question}>partial result on Q${n.question}</a>` : null}${isNew(n) ? html`<span class="new">new</span>` : null}</div>
         <h2 class="note-title"><${Rich} src=${n.title || 'Untitled'} inline=${true} /></h2>
         <div class="meta">
           <span>${fmtDate(n.date)}</span>
           ${n.filed_by ? html`<span>filed by ${n.filed_by}</span>` : null}
           ${n.written_by ? html`<span>written by ${n.written_by}</span>` : null}
-          ${n.topics.map(t => html`<button key=${t} class="topic" onClick=${() => { S.ui.topic = t; location.hash = 'notes'; }}>${t}</button>`)}
+          ${n.topics.map(t => html`<button key=${t} class="topic" onClick=${() => goTo(folderHref('notes', secId(n.section)), { topic: t, qNotes: '' })}>${t}</button>`)}
         </div>
         ${n.summary ? html`<${Rich} src=${n.summary} base=${n.dir} class="note-sum" />` : null}
         ${n.origin ? html`<details class="origin"><summary>How it was produced</summary><${Rich} src=${n.origin} base=${n.dir} /></details>` : null}
@@ -1610,7 +1802,9 @@ function NotePage({ num, focus }) {
 
 /* ------------------------------------------------------------------ questions */
 
-function QuestionItem({ q, compact }) {
+/* One question with what can be done to it: edit, resolve, reopen, mark major, remove. On its own page
+   (`page`) it is the heading of that page; elsewhere its label links to the page. */
+function QuestionItem({ q, compact, page }) {
   const [mode, setMode] = useState(null);
   const [text, setText] = useState('');
   const [ans, setAns] = useState('');
@@ -1619,10 +1813,8 @@ function QuestionItem({ q, compact }) {
   const dom = 'q-' + q.num;
   const run = async (path, body, msg) => { setBusy(true); const ok = await act(path, body, msg); setBusy(false); if (ok) setMode(null); };
   const refs = ans.split(/[,;\s]+/).filter(x => /^\d+\.\d+$/.test(x));
-  const prog = q.progress.slice().sort((a, b) => b - a), mat = q.material;
-  const tree = p => REMOTE ? 'https://github.com/' + REMOTE.repo + '/tree/' + encodeURIComponent(REMOTE.branch) + '/' + segs(p) : '';
-  return html`<article class=${cx('q', resolved && 'done')} id=${dom}>
-    <div class="q-label">Q${q.num}${q.major ? html`<span class="q-major" title="One of you regards this as a major question">major</span>` : null}</div>
+  return html`<article class=${cx('q', resolved && 'done', page && 'q-page')} id=${dom}>
+    <div class="q-label">${page ? 'Q' + q.num : html`<a href=${'#question-' + q.num}>Q${q.num}</a>`}${q.major ? html`<span class="q-major" title="One of you regards this as a major question">major</span>` : null}</div>
     <div>
       ${mode === 'edit' ? html`<form class="inline-form" style="margin-top:0" onSubmit=${e => { e.preventDefault(); if (text.trim()) run('question/edit', { num: q.num, text: text.trim() }); }}>
         <label class="lab" for=${dom + '-edit'}>Question ${q.num}</label>
@@ -1630,14 +1822,6 @@ function QuestionItem({ q, compact }) {
         <div class="hstack"><button class="btn primary sm" type="submit" disabled=${busy || !text.trim()}>Save</button><button class="btn sm" type="button" onClick=${() => setMode(null)}>Cancel</button></div>
       </form>` : html`<${Rich} src=${q.text} class="q-text" />`}
       ${resolved && q.resolution ? html`<p class="remark" style="margin-top:8px"><span class="remark-k">Resolution.</span> <${Rich} src=${q.resolution} inline=${true} /></p>` : null}
-      ${!compact && (prog.length || mat.length || (q.dir && !resolved)) ? html`<details class="prog" open=${prog.length + mat.length > 0 && prog.length + mat.length <= 4}>
-        <summary>${prog.length || mat.length ? 'Progress: ' + [prog.length ? plural(prog.length, 'note') : '', mat.length ? plural(mat.length, 'other item') : ''].filter(Boolean).join(' and ') : 'Progress: nothing yet'}</summary>
-        <p class="prog-where">Partial results go in <code>${q.dir}/progress/</code>: notes filed with <code>./archive new --question ${q.num}</code>, and any other material as files.</p>
-        ${prog.length ? html`<ul class="prog-list">${prog.map(num => { const pn = S.ix.noteByNum.get(num); return html`<li key=${num}><a href=${'#note-' + num}><span class="pn">N${num}</span>${pn ? html`<${Rich} src=${pn.title || 'Untitled'} inline=${true} />` : null}</a></li>`; })}</ul>` : null}
-        ${mat.length ? html`<ul class="prog-list">${mat.map(m => html`<li key=${m.name}>${m.folder
-          ? (REMOTE ? html`<a href=${tree(m.path)} target="_blank" rel="noopener">${m.name}/</a>` : html`<span>${m.name}/</span>`)
-          : html`<a href=${outHref('/files/' + segs(m.path))} target="_blank" rel="noopener">${m.name}</a>`}<span class="pm">${[m.title, m.by, m.date ? fmtDate(m.date) : '', m.folder ? plural(m.files, 'file') : ''].filter(Boolean).join(' · ')}</span></li>`)}</ul>` : null}
-      </details>` : null}
       ${mode === 'resolve' ? html`<form class="inline-form" onSubmit=${e => { e.preventDefault(); if (needBy()) run('question/resolve', { num: q.num, by: S.by, resolution: text.trim(), answered_by: refs }, 'Q' + q.num + ' resolved.'); }}>
         <label class="lab" for=${dom + '-res'}>How was it settled?</label>
         <textarea id=${dom + '-res'} class="in tex" rows="3" value=${text} onInput=${e => setText(e.target.value)} placeholder="The answer in a sentence or two." /><${Preview} src=${text} />
@@ -1652,10 +1836,10 @@ function QuestionItem({ q, compact }) {
         ${q.raised_in != null && !compact ? html`<a class="src" href=${'#note-' + q.raised_in}>raised in note ${q.raised_in}</a>` : null}
         ${resolved ? html`<span>resolved</span>` : null}
         ${q.answered_by.length ? html`<span>answered by <${Refs} ids=${q.answered_by} /></span>` : null}
+        ${!page && q.progress.length ? html`<a class="src" href=${'#question-' + q.num}>${plural(q.progress.length, 'partial result')} →</a>` : null}
         ${mode ? null : html`<span class="grow"></span>
           ${resolved ? html`<button class="lnk act" onClick=${() => run('question/reopen', { num: q.num }, 'Q' + q.num + ' reopened.')}>Reopen</button>`
             : html`<button class="lnk act" onClick=${() => { setText(''); setAns(''); setMode('resolve'); }}>Resolve</button>`}
-          ${resolved || REMOTE || !q.dir ? null : html`<a class="lnk act" href="#add" onClick=${() => { S.ui.addPlace = 'q:' + q.num; }}>Add a PDF to its progress</a>`}
           ${resolved ? null : html`<button class="lnk act" onClick=${() => run('question/major', { num: q.num, major: !q.major }, 'Q' + q.num + (q.major ? ' is no longer marked major.' : ' marked major.'))}>${q.major ? 'Not major' : 'Mark major'}</button>`}
           <button class="lnk act" onClick=${() => { setText(q.text); setMode('edit'); }}>Edit</button>
           <button class="lnk act danger" onClick=${() => setMode('del')}>Remove</button>`}
@@ -1664,27 +1848,36 @@ function QuestionItem({ q, compact }) {
   </article>`;
 }
 
-function QuestionsView({ focus }) {
+/* A question in the list: its title and opening, how much progress there is, and the way to its page. */
+function QuestionCard({ q }) {
+  const np = q.progress.length, nm = q.material.length;
+  return html`<article class=${cx('q qcard', q.status !== 'open' && 'done')} id=${'q-' + q.num}>
+    <div class="q-label">Q${q.num}${q.major ? html`<span class="q-major" title="One of you regards this as a major question">major</span>` : null}</div>
+    <div class="qcard-body">
+      <h3 class="qcard-title"><a href=${'#question-' + q.num}>${q.title || 'Question ' + q.num}</a></h3>
+      <${Rich} src=${q.text} inline=${true} tag="div" class="q-text clamp" />
+      <div class="thm-foot">
+        <span>${[q.asked_by, fmtDate(q.date)].filter(Boolean).join(' · ')}</span>
+        ${q.status !== 'open' ? html`<span>resolved</span>` : null}
+        ${np || nm ? html`<span class="pc">${[np ? plural(np, 'partial result') : '', nm ? plural(nm, 'other file') : ''].filter(Boolean).join(' · ')}</span>` : null}
+      </div>
+    </div>
+  </article>`;
+}
+
+function QuestionsView() {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [sec, setSec] = useState(() => lsGet('eia.qsec') || '');
-  const secs = S.sections.concat(S.questions.some(q => !S.ix.secById.has(q.section)) ? [{ id: '', title: 'Outside any section' }] : []);
-  const bySec = list => secs.map(x => [x, list.filter(q => (S.ix.secById.has(q.section) ? q.section : '') === x.id)]).filter(g => g[1].length);
-  const grouped = list => bySec(list).map(g => html`<div key=${g[0].id} class="q-sec">${secs.length > 1 ? html`<h3 class="q-sec-title">${g[0].title}</h3>` : null}<div class="qlist">${g[1].map(q => html`<${QuestionItem} key=${q.num} q=${q} />`)}</div></div>`);
+  const fs = folders();
+  const grouped = list => fs.map(f => [f, list.filter(q => secId(q.section) === f.id)]).filter(g => g[1].length)
+    .map(g => html`<section key=${g[0].id} class="q-sec">
+      ${fs.length > 1 ? html`<h3 class="q-sec-title"><a href=${folderHref('notes', g[0].id)}>${g[0].title}</a><span class="n">${g[1].length}</span></h3>` : null}
+      <div class="qlist">${g[1].map(q => html`<${QuestionCard} key=${q.num} q=${q} />`)}</div></section>`);
   const askSec = S.ix.secById.has(sec) ? sec : (S.sections[0] ? S.sections[0].id : '');
   // Major questions first; otherwise the order of the archive.
   const open = S.questions.filter(q => q.status === 'open').map((q, i) => [q, i]).sort((x, y) => (y[0].major ? 1 : 0) - (x[0].major ? 1 : 0) || x[1] - y[1]).map(x => x[0]);
   const done = S.questions.filter(q => q.status !== 'open');
-  const focusDone = focus != null && done.some(q => q.num === focus);
-  useEffect(() => {
-    if (focus == null) return undefined;
-    const el = document.getElementById('q-' + focus);
-    if (!el) return undefined;
-    el.scrollIntoView({ block: 'center' });
-    el.classList.add('flash');
-    const t = setTimeout(() => el.classList.remove('flash'), 1800);
-    return () => clearTimeout(t);
-  }, [focus, S.questions.length > 0]);
   const ask = async e => {
     e.preventDefault();
     if (!text.trim() || !needBy()) return;
@@ -1694,19 +1887,56 @@ function QuestionsView({ focus }) {
     if (ok) setText('');
   };
   return html`<div class="wrap pad">
-    <div class="view-head"><h2>Open questions</h2><p class="lede">What the theory still has to explain, section by section. Each question has a progress folder for the partial results on it. Point an agent at one, or settle it and say which finding does. The ones you regard as major come first.</p></div>
-    <form class="inline-form panel" style="margin-bottom:8px" onSubmit=${ask}>
-      <label class="lab" for="q-new">Ask a question</label>
-      <textarea id="q-new" class="in tex" rows="2" value=${text} onInput=${e => setText(e.target.value)} placeholder="One self-contained question. Markdown, with $…$ for mathematics." />
-      <${Preview} src=${text} />
-      <div class="hstack">${S.sections.length ? html`<label class="lab" for="q-sec" style="margin:0">In</label><select id="q-sec" class="in sel" style="width:auto" value=${askSec} onChange=${e => { setSec(e.target.value); lsSet('eia.qsec', e.target.value); }}>
-        ${S.sections.map(x => html`<option key=${x.id} value=${x.id}>${x.title}</option>`)}</select>` : null}
-        <button class="btn primary sm" type="submit" disabled=${busy || !text.trim()}>Add the question</button></div>
-    </form>
+    <div class="view-head"><h2>Questions</h2><p class="lede">What the theory still has to explain, by topic. Open a question to see the partial results on it. The ones you regard as major come first.</p></div>
+    ${REMOTE ? null : html`<details class="ask panel">
+      <summary>Ask a question</summary>
+      <form class="inline-form" onSubmit=${ask}>
+        <label class="lab" for="q-new">The question</label>
+        <textarea id="q-new" class="in tex" rows="2" value=${text} onInput=${e => setText(e.target.value)} placeholder="One self-contained question. Markdown, with $…$ for mathematics." />
+        <${Preview} src=${text} />
+        <div class="hstack">${S.sections.length ? html`<label class="lab" for="q-sec" style="margin:0">In</label><select id="q-sec" class="in sel" style="width:auto" value=${askSec} onChange=${e => { setSec(e.target.value); lsSet('eia.qsec', e.target.value); }}>
+          ${S.sections.map(x => html`<option key=${x.id} value=${x.id}>${x.title}</option>`)}</select>` : null}
+          <button class="btn primary sm" type="submit" disabled=${busy || !text.trim()}>Add the question</button></div>
+      </form>
+    </details>`}
     ${open.length ? grouped(open)
       : html`<p class="quiet-line">${done.length ? 'No question is open.' : 'No questions yet. The first one you ask appears here.'}</p>`}
-    ${done.length ? html`<details class="resolved" open=${focusDone}><summary>${plural(done.length, 'resolved question')}</summary>
+    ${done.length ? html`<details class="resolved"><summary>${plural(done.length, 'resolved question')}</summary>
       ${grouped(done)}</details>` : null}
+  </div>`;
+}
+
+/* Files in a progress folder other than notes: write-ups, computations, code. */
+function MaterialList({ q }) {
+  const tree = p => 'https://github.com/' + REMOTE.repo + '/tree/' + encodeURIComponent(REMOTE.branch) + '/' + segs(p);
+  return html`<ul class="prog-list">${q.material.map(m => html`<li key=${m.name}>${m.folder
+    ? (REMOTE ? html`<a href=${tree(m.path)} target="_blank" rel="noopener">${m.name}/</a>` : html`<span>${m.name}/</span>`)
+    : html`<a href=${outHref('/files/' + segs(m.path))} target="_blank" rel="noopener">${m.name}</a>`}<span class="pm">${[m.title, m.by, m.date ? fmtDate(m.date) : '', m.folder ? plural(m.files, 'file') : ''].filter(Boolean).join(' · ')}</span></li>`)}</ul>`;
+}
+
+function QuestionPage({ num }) {
+  const [qs, setQs] = useState('');
+  const q = S.ix.qByNum.get(num);
+  if (!q) return html`<div class="wrap pad"><p class="quiet-line">Q${num} is not in the archive. It may have been removed or renumbered.</p><p><a href="#questions">All questions</a></p></div>`;
+  const sid = secId(q.section);
+  const prog = q.progress.map(n => S.ix.noteByNum.get(n)).filter(Boolean).sort((a, b) => b.num - a.num);
+  const ts = terms(qs);
+  const list = prog.filter(n => ts.every(t => n._hay.indexOf(t) !== -1));
+  return html`<div class="wrap pad qpage">
+    <${Crumbs} trail=${[['Questions', '#questions'], [secTitle(q.section), folderHref('notes', sid)], ['Q' + q.num]]} />
+    <div class="eyebrow">Question ${q.num} · ${secTitle(q.section)} · ${q.status === 'open' ? 'open' : 'resolved'}</div>
+    <h2 class="qpage-title">${q.title || 'Question ' + q.num}</h2>
+    <div class="qlist"><${QuestionItem} q=${q} page=${true} /></div>
+    <section class="sec qprog">
+      <div class="sec-head"><h3>Partial results</h3><span class="count">${prog.length}</span><span class="grow"></span>
+        ${!REMOTE && q.dir && q.status === 'open' ? html`<a class="btn sm" href="#add" onClick=${() => { S.ui.addPlace = 'q:' + q.num; }}>Add a PDF to its progress</a>` : null}</div>
+      ${q.dir ? html`<p class="prog-where">What agents find towards an answer goes in <code>${q.dir}/progress/</code>: notes filed with <code>./archive new --question ${q.num}</code>, and anything else as files.</p>` : null}
+      ${prog.length > 6 ? html`<div class="filters"><input class="in search" type="search" placeholder=${'Search the ' + plural(prog.length, 'partial result')} aria-label="Search the partial results" value=${qs} onInput=${e => setQs(e.target.value)} />${qs ? html`<button class="btn quiet sm" onClick=${() => setQs('')}>Clear</button>` : null}</div>` : null}
+      ${list.length ? html`<div class="rows">${list.map(n => html`<${NoteRow} key=${n.num} n=${n} ctx="question" onTopic=${setQs} />`)}</div>`
+        : prog.length ? html`<p class="quiet-line">None matches. <button class="lnk" onClick=${() => setQs('')}>Clear the search</button></p>`
+        : html`<p class="quiet-line">No partial results yet.</p>`}
+      ${q.material.length ? html`<h4 class="sub-h">Other material</h4><${MaterialList} q=${q} />` : null}
+    </section>
   </div>`;
 }
 
@@ -1887,7 +2117,7 @@ function AddNote() {
     setBusy(false);
   };
   if (!started) {
-    return html`<div class="wrap pad"><a class="back" href="#notes">← All notes</a>
+    return html`<div class="wrap pad"><a class="back" href="#notes">← Notes</a>
       <div class=${cx('drop', over && 'over')}
         onDragOver=${e => { e.preventDefault(); setOver(true); }} onDragLeave=${() => setOver(false)}
         onDrop=${e => { e.preventDefault(); e.stopPropagation(); setOver(false); S.dragging = false; emit(); take(e.dataTransfer.files); }}>
@@ -1902,7 +2132,7 @@ function AddNote() {
       </div>
     </div>`;
   }
-  return html`<div class="wrap pad"><a class="back" href="#notes">← All notes</a>
+  return html`<div class="wrap pad"><a class="back" href="#notes">← Notes</a>
     <form class="form panel" onSubmit=${submit}>
       ${file ? html`<div class="filestrip"><span class="kind">PDF</span><b>${file.name}</b><span>${fmtBytes(file.size)}${pages ? ' · ' + plural(pages, 'page') : ''}</span><span class="grow"></span>
         <button class="lnk act" type="button" onClick=${() => { setFile(null); setPages(null); }}>Remove</button></div>`
@@ -1945,12 +2175,14 @@ function App() {
   if (S.phase === 'signin') view = html`<${SignIn} />`;
   else if (S.phase === 'opening' || (REMOTE && !S.rev)) view = html`<div class="wrap pad"><p class="quiet-line">Opening the archive…</p></div>`;
   else if (r.view === 'note') view = html`<${NotePage} key=${'note-' + r.num} num=${r.num} focus=${r.focus} />`;
-  else if (r.view === 'findings') view = html`<${FindingsView} />`;
-  else if (r.view === 'questions') view = html`<${QuestionsView} focus=${r.focus} />`;
+  else if (r.view === 'findings') view = r.sec != null ? html`<${FindingsList} key=${'f-' + r.sec} id=${r.sec} />` : html`<${FindingsHome} />`;
+  else if (r.view === 'question') view = html`<${QuestionPage} key=${'q-' + r.num} num=${r.num} />`;
+  else if (r.view === 'questions') view = html`<${QuestionsView} />`;
   else if (r.view === 'picture') view = html`<${PictureView} />`;
   else if (r.view === 'agents') view = html`<${AgentsView} />`;
   else if (r.view === 'add' && !REMOTE) view = html`<${AddNote} />`;
-  else view = html`<${NotesView} />`;
+  else if (r.view === 'notes' && r.sec != null) view = html`<${NotesFolder} key=${'n-' + r.sec} id=${r.sec} />`;
+  else view = html`<${NotesHome} />`;
   return html`
     <${Masthead} />
     <${Rail} />
@@ -1961,11 +2193,25 @@ function App() {
     ${S.dragging && r.view !== 'add' ? html`<div class="veil"><div>Drop to file it</div></div>` : null}`;
 }
 
+/* Where the reader was on each list, so that coming back to it returns there. */
+const SCROLL = new Map();
+const routeKey = r => [r.view, r.sec == null ? '' : r.sec, r.num || ''].join('|');
+const keepsPlace = r => r.view === 'notes' || r.view === 'findings' || r.view === 'questions' || r.view === 'question';
 window.addEventListener('hashchange', () => {
   const prev = S.route;
+  SCROLL.set(routeKey(prev), window.scrollY);
   S.route = parseRoute();
-  if (prev.view !== S.route.view || prev.num !== S.route.num) window.scrollTo(0, 0);
+  const r = S.route;
+  /* A folder opens unfiltered, apart from what the link that led there asked for. */
+  if ((r.view === 'notes' || r.view === 'findings') && r.sec != null && (prev.view !== r.view || prev.sec !== r.sec)) {
+    Object.assign(S.ui, { qNotes: '', qFind: '', topic: '', standing: 'all', withProg: false });
+  }
+  if (S.ui.pending) { Object.assign(S.ui, S.ui.pending); S.ui.pending = null; }
   emit();
+  if (r.focus == null && routeKey(prev) !== routeKey(r)) {
+    const y = keepsPlace(r) ? (SCROLL.get(routeKey(r)) || 0) : 0;
+    setTimeout(() => window.scrollTo(0, y), 0);
+  }
 });
 
 const dragHasFiles = e => !!e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf('Files') !== -1;
