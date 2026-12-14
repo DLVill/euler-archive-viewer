@@ -1942,13 +1942,78 @@ function QuestionPage({ num }) {
 
 /* ------------------------------------------------------------------ the picture */
 
+/* The sections of the picture, read off the page as it is drawn: its h2 and h3 headings, each given
+   an id to scroll to. `cur` is the section the reader is in. */
+function usePicToc(mainRef, on, src) {
+  const [toc, setToc] = useState([]);
+  const [cur, setCur] = useState('');
+  /* Before the first paint, so that the page does not jump when the contents appear. */
+  (preactHooks.useLayoutEffect || useEffect)(() => {
+    const root = on && mainRef.current ? mainRef.current.querySelector('.prose') : null;
+    if (!root) { setToc([]); return; }
+    const seen = new Set();
+    setToc(Array.from(root.querySelectorAll(':scope > h2, :scope > h3')).map(hd => {
+      const c = hd.cloneNode(true);
+      c.querySelectorAll('.katex-mathml').forEach(n => n.remove());
+      const label = c.textContent.replace(/\s+/g, ' ').trim();
+      let id = 'pic-' + (label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'section');
+      while (seen.has(id)) id += '-';
+      seen.add(id);
+      hd.id = id;
+      return { id: id, sub: hd.tagName === 'H3', label: label };
+    }));
+  }, [on, src]);
+  useEffect(() => {
+    if (!toc.length) { setCur(''); return; }
+    let raf = 0;
+    const read = () => {
+      raf = 0;
+      const rail = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--rail')) || 52;
+      let id = '';
+      for (const t of toc) {
+        const el = document.getElementById(t.id);
+        if (!el) continue;
+        if (el.getBoundingClientRect().top > rail + 60) break;
+        id = t.id;
+      }
+      setCur(id);
+    };
+    const later = () => { if (!raf) raf = requestAnimationFrame(read); };
+    read();
+    window.addEventListener('scroll', later, { passive: true });
+    window.addEventListener('resize', later);
+    return () => { window.removeEventListener('scroll', later); window.removeEventListener('resize', later); if (raf) cancelAnimationFrame(raf); };
+  }, [toc]);
+  useEffect(() => {
+    const nav = document.getElementById('pic-toc');
+    const at = nav && nav.querySelector('[aria-current]');
+    if (!at || nav.scrollHeight <= nav.clientHeight) return;
+    const top = at.offsetTop, bottom = top + at.offsetHeight;
+    if (top < nav.scrollTop) nav.scrollTop = top - 8;
+    else if (bottom > nav.scrollTop + nav.clientHeight) nav.scrollTop = bottom - nav.clientHeight + 8;
+  }, [cur]);
+  return [toc, cur];
+}
+
 function PictureView() {
   const [edit, setEdit] = useState(false);
   const [text, setText] = useState('');
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [base, setBase] = useState('');
+  const [tocOpen, setTocOpen] = useState(false);
+  const main = useRef(null);
   const body = S.picture.replace(/^\s*#[ \t]+[^\n]*\n?/, '').trim();
+  const [toc, cur] = usePicToc(main, !edit && !!body, S.picture);
+  const withToc = toc.length > 2;
+  const goSec = id => {
+    setTocOpen(false);
+    /* On a narrow screen the list folds away first, so that the heading is where it will stay. */
+    setTimeout(() => {
+      const el = document.getElementById(id);
+      if (el) el.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    }, 0);
+  };
   const begin = () => {
     const draft = lsGet('eia.picture');
     setText(draft != null && draft.trim() ? draft : (S.picture.trim() || '# The picture\n\n'));
@@ -1964,8 +2029,16 @@ function PictureView() {
     if (ok) { lsDel('eia.picture'); setEdit(false); }
   };
   const prompt = 'Revise PICTURE.md so that it reflects the current ledger, as AGENTS.md describes: organise by theme, say for each claim how far it can be trusted, flag what rests on gaps, and end with what to do next. Then run ./archive sync.';
-  return html`<div class="wrap pad"><div class="picture">
-    <div class="pic-main">
+  return html`<div class="wrap pad"><div class=${cx('picture', withToc && 'with-toc')}>
+    ${!edit && body ? html`<div class="pic-tools">
+      ${withToc ? html`<button class="btn sm pic-toc-k" aria-expanded=${tocOpen ? 'true' : 'false'} aria-controls="pic-toc" onClick=${() => setTocOpen(!tocOpen)}>Contents<svg class="caret" viewBox="0 0 8 8" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 3l2.5 2.5L6.5 3" /></svg></button>` : null}
+      <button class="btn sm" onClick=${begin}>Edit</button>
+    </div>` : null}
+    ${withToc ? html`<nav id="pic-toc" class=${cx('pic-toc', tocOpen && 'open')} aria-label="Sections of the picture">
+      <h3>Contents</h3>
+      <ol>${toc.map(t => html`<li key=${t.id} class=${t.sub ? 'sub' : null}><button aria-current=${cur === t.id ? 'location' : null} onClick=${() => goSec(t.id)}>${t.label}</button></li>`)}</ol>
+    </nav>` : null}
+    <div class="pic-main" ref=${main}>
       ${edit ? html`<div class="form">
         <div class="pic-tools">
           <button class="btn primary" disabled=${busy} onClick=${save}>Save</button>
@@ -1977,10 +2050,7 @@ function PictureView() {
           <label class="lab" for="pic-text">PICTURE.md (Markdown; refer to findings as \`12.3\`, notes as \`N12\`, questions as \`Q7\`)</label>
           <textarea id="pic-text" class="in editor" value=${text} onInput=${e => { setText(e.target.value); lsSet('eia.picture', e.target.value); }} />
         </div>`}
-      </div>` : body ? html`<div>
-        <div class="pic-tools"><button class="btn sm" onClick=${begin}>Edit</button></div>
-        <${Rich} src=${S.picture} />
-      </div>` : html`<div class="empty" style="margin-top:0">
+      </div>` : body ? html`<${Rich} src=${S.picture} />` : html`<div class="empty" style="margin-top:0">
         <h2>The picture is not drawn yet</h2>
         <p>This is where the theory is written down as it stands: what is established, what is only claimed, how the pieces fit, and what to do next. It is one Markdown file, PICTURE.md, that you and your agents revise as the ledger grows.</p>
         <div class="hstack" style="margin-bottom:16px"><button class="btn primary" onClick=${begin}>Start writing</button></div>
@@ -2196,7 +2266,7 @@ function App() {
 /* Where the reader was on each list, so that coming back to it returns there. */
 const SCROLL = new Map();
 const routeKey = r => [r.view, r.sec == null ? '' : r.sec, r.num || ''].join('|');
-const keepsPlace = r => r.view === 'notes' || r.view === 'findings' || r.view === 'questions' || r.view === 'question';
+const keepsPlace = r => r.view === 'notes' || r.view === 'findings' || r.view === 'questions' || r.view === 'question' || r.view === 'picture';
 window.addEventListener('hashchange', () => {
   const prev = S.route;
   SCROLL.set(routeKey(prev), window.scrollY);
